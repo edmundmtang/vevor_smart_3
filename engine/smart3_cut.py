@@ -96,7 +96,7 @@ def num(node, key, default='0'):
     return float(raw)
 
 
-def parse_svg(path):
+def parse_svg(path, *, ignore_dashed=False, ignore_no_stroke=False, cut_group=None):
     root = ET.parse(path).getroot()
     if local(root.tag) != 'svg':
         raise ValueError('File is not an SVG')
@@ -120,25 +120,65 @@ def parse_svg(path):
     if abs(sx - sy) > 1e-7 and root.get('preserveAspectRatio') != 'none':
         raise ValueError('Unequal SVG viewBox scaling is unsupported; use equal aspect ratio')
     outlines = []
+    if cut_group is not None:
+        if not cut_group.strip():
+            raise ValueError('--cut-group must name a nonempty SVG group id')
+        matches = [n for n in root.iter() if local(n.tag) == 'g' and n.get('id') == cut_group]
+        if len(matches) != 1:
+            raise ValueError(f'Expected exactly one SVG <g> with id={cut_group!r}; found {len(matches)}')
 
     def point(x, y):
         return ((x-left)*sx, (y-top)*sy)
 
-    def walk(node, inside_defs=False):
+    def style_values(node, inherited):
+        # Presentation attributes and inline styles override inherited values.
+        # No external CSS or <style> selectors are evaluated.
+        result = dict(inherited)
+        for key in ('stroke', 'stroke-dasharray', 'visibility', 'display', 'stroke-opacity', 'opacity'):
+            if node.get(key) is not None:
+                result[key] = node.get(key).strip()
+        inline = node.get('style', '')
+        for declaration in inline.split(';'):
+            if ':' in declaration:
+                key, value = declaration.split(':', 1)
+                key, value = key.strip().lower(), value.strip()
+                if key in ('stroke', 'stroke-dasharray', 'visibility', 'display', 'stroke-opacity', 'opacity'):
+                    result[key] = value
+        return result
+
+    def walk(node, inherited=None, selected=False):
+        if inherited is None:
+            inherited = {'stroke': 'none', 'stroke-dasharray': 'none',
+                         'visibility': 'visible', 'display': 'inline',
+                         'stroke-opacity': '1', 'opacity': '1'}
         tag = local(node.tag)
+        # Avoid processing unrelated artwork in cut-group mode, including
+        # unsupported elements outside the requested group.
+        selected = selected or (cut_group is not None and tag == 'g' and node.get('id') == cut_group)
         if tag not in SUPPORTED:
+            if cut_group is not None and not selected:
+                return
             raise ValueError(f'Unsupported SVG element <{tag}>; convert to paths or remove it')
         if node.get('transform'):
             raise ValueError('SVG transforms are not yet supported; flatten transforms in Inkscape')
-        if node.get('style') and re.search(r'(?:display\s*:\s*none|visibility\s*:\s*hidden)', node.get('style'), re.I):
+        style = style_values(node, inherited)
+        if style['display'].lower() == 'none' or style['visibility'].lower() in ('hidden', 'collapse'):
             return
-        if node.get('display') == 'none' or node.get('visibility') == 'hidden':
+        if tag == 'defs':
             return
-        if inside_defs or tag == 'defs':
-            return
-        if tag in ('svg','g','metadata','title','desc','namedview'):
+        if tag in ('svg', 'g', 'metadata', 'title', 'desc', 'namedview'):
             for child in node:
-                walk(child)
+                walk(child, style, selected)
+            return
+        if cut_group is not None and not selected:
+            return
+        dash = style['stroke-dasharray'].strip().lower()
+        if ignore_dashed and dash not in ('', 'none'):
+            return
+        stroke = style['stroke'].strip().lower()
+        if ignore_no_stroke and (stroke in ('', 'none', 'transparent') or
+                                 style['stroke-opacity'].strip() in ('0', '0.0') or
+                                 style['opacity'].strip() in ('0', '0.0')):
             return
         paths = []
         if tag == 'rect':
@@ -186,7 +226,7 @@ def parse_svg(path):
 
     walk(root)
     if not outlines:
-        raise ValueError('No supported cutting geometry found')
+        raise ValueError('No supported cutting geometry remains after SVG filtering')
     return outlines
 
 
